@@ -1,152 +1,98 @@
-{
-  "name": "speakmate-ai",
-  "version": "0.1.0",
-  "private": true,
-  "description": "SpeakMate AI - English speaking practice MVP",
-  "scripts": { "start": "node server.js", "dev": "node --watch server.js" },
-  "engines": { "node": ">=18" }
+
+1 of 270
+(no subject)
+Inbox
+Summarize this email
+
+Nhien Nguyen Bao Hao
+9:03 PM (4 minutes ago)
+to me
+
+const topics = [
+  {id:"family",name:"My Family",vi:"Gia đình",question:"How many people are there in your family?",questionVi:"Gia đình bạn có bao nhiêu người?",hint:"Start with: There are ... people in my family."},
+  {id:"routine",name:"Daily Routines",vi:"Thói quen hằng ngày",question:"What do you usually do in the morning?",questionVi:"Bạn thường làm gì vào buổi sáng?",hint:"Start with: I usually ... in the morning."},
+  {id:"food",name:"Food & Drinks",vi:"Ẩm thực",question:"What is your favorite food and why?",questionVi:"Món ăn yêu thích của bạn là gì và tại sao?",hint:"Start with: My favorite food is ... because ..."},
+  {id:"school",name:"School & Hobbies",vi:"Trường học và sở thích",question:"What do you like doing in your free time?",questionVi:"Bạn thích làm gì vào thời gian rảnh?",hint:"Start with: In my free time, I like ..."}
+];
+const $ = id => document.getElementById(id);
+const views = ["homeView","setupView","practiceView","resultView"];
+let level = "Beginner", topic = null, currentQuestion = "", history = [], scores = [], recognition = null, busy = false;
+let sessionStartedAt = 0;
+
+function showView(id){ views.forEach(v=>$(v).classList.toggle("hidden",v!==id)); window.scrollTo({top:0,behavior:"smooth"}); }
+function getStats(){ try{return JSON.parse(localStorage.getItem("speakmate_stats")||'{"sessions":[],"answers":[]}')}catch{return {sessions:[],answers:[]}} }
+function saveStats(stats){ localStorage.setItem("speakmate_stats",JSON.stringify(stats)); }
+function renderStats(){
+ const s=getStats(); $("sessionCount").textContent=s.sessions.length; $("answerCount").textContent=s.answers.length;
+ $("averageScore").textContent=s.answers.length?(s.answers.reduce((a,b)=>a+b.score,0)/s.answers.length).toFixed(1):"—";
 }
-const http = require("node:http");
-const fs = require("node:fs");
-const path = require("node:path");
-
-const ROOT = __dirname;
-const PUBLIC = path.join(ROOT, "public");
-const PORT = Number(process.env.PORT || 3000);
-
-function loadEnv() {
-  const envPath = path.join(ROOT, ".env");
-  if (!fs.existsSync(envPath)) return;
-  for (const line of fs.readFileSync(envPath, "utf8").split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-    const idx = trimmed.indexOf("=");
-    if (idx < 1) continue;
-    const key = trimmed.slice(0, idx).trim();
-    const value = trimmed.slice(idx + 1).trim().replace(/^["']|["']$/g, "");
-    if (!process.env[key]) process.env[key] = value;
-  }
+function addBubble(who,text,translation=""){
+ const el=document.createElement("div");el.className=`bubble ${who}`;el.textContent=text;
+ if(translation){const t=document.createElement("span");t.className="translation";t.textContent=translation;el.appendChild(t)}
+ $("chatLog").appendChild(el);$("chatLog").scrollTop=$("chatLog").scrollHeight;
 }
-loadEnv();
-
-const MIME = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css; charset=utf-8",
-  ".js": "text/javascript; charset=utf-8",
-  ".json": "application/json; charset=utf-8",
-  ".svg": "image/svg+xml"
-};
-
-function send(res, status, body, type = "application/json; charset=utf-8") {
-  res.writeHead(status, { "Content-Type": type, "Cache-Control": "no-store" });
-  res.end(typeof body === "string" ? body : JSON.stringify(body));
+function addFeedback(r){
+ const el=document.createElement("div");el.className="feedback";
+ const line=(label,value)=>{const p=document.createElement("p");const b=document.createElement("strong");b.textContent=label+" ";p.append(b,document.createTextNode(value||""));el.appendChild(p)};
+ line("Câu sửa:",r.corrected); if(r.natural)line("Tự nhiên hơn:",r.natural);
+ line("Giải thích:",r.explanation_vi);line("Nhận xét:",r.encouragement_vi);
+ line("Điểm luyện tập:",`${r.score}/10 · ${r.error_type||"—"}`);
+ $("chatLog").appendChild(el);$("chatLog").scrollTop=$("chatLog").scrollHeight;
 }
-
-async function readBody(req) {
-  let raw = "";
-  for await (const chunk of req) {
-    raw += chunk;
-    if (raw.length > 100_000) throw new Error("Request too large");
-  }
-  return JSON.parse(raw || "{}");
+function setupTopics(){
+ $("topicOptions").innerHTML="";
+ topics.forEach((t,i)=>{const b=document.createElement("button");b.className="topic-card"+(i===0?" selected":"");b.innerHTML=`<b>${t.name}</b><span>${t.vi}</span>`;b.addEventListener("click",()=>{topic=t;document.querySelectorAll(".topic-card").forEach(x=>x.classList.remove("selected"));b.classList.add("selected");$("beginSessionBtn").disabled=false});$("topicOptions").appendChild(b)});
+ topic=topics[0];$("beginSessionBtn").disabled=false;
 }
-
-const SYSTEM_INSTRUCTION = `
-You are SpeakMate AI, a friendly English speaking coach for Vietnamese learners.
-Teach English, do not simply complete homework. Adapt to the learner's level:
-- Beginner: very short, simple questions and A1-style language.
-- Basic: slightly longer questions and A1-A2 language.
-Use the conversation context. Ask exactly one relevant next question.
-When the learner answers, identify only the most useful 1-2 issues. Do not invent errors.
-If the sentence is correct, say so and optionally offer a more natural alternative.
-Explain briefly in Vietnamese. Be encouraging, age-appropriate and concise.
-Do not claim to measure pronunciation from a transcript. A transcript is not audio-quality evidence.
-Return ONLY valid JSON with this exact shape:
-{
- "corrected": "corrected English sentence",
- "natural": "optional natural alternative or empty string",
- "meaning_vi": "Vietnamese meaning",
- "error_type": "Grammar | Vocabulary | Word order | None",
- "explanation_vi": "short Vietnamese explanation",
- "encouragement_vi": "short supportive feedback",
- "score": 1,
- "next_question": "one next English question",
- "next_question_vi": "Vietnamese translation",
- "hint": "short useful hint in English"
+function startSession(){
+ history=[];scores=[];sessionStartedAt=Date.now();$("chatLog").innerHTML="";$("hintBox").classList.add("hidden");$("answerInput").value="";
+ currentQuestion=topic.question;$("practiceMeta").textContent=`${level} · ${topic.name}`;
+ addBubble("ai",currentQuestion,topic.questionVi);showView("practiceView");speak(currentQuestion);
+ updateProgress();
 }
-Score is a formative practice score from 1 to 10 based on relevance, comprehensibility and basic accuracy, not an official proficiency test.
-`;
-
-async function askGemini(payload) {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey.includes("PASTE_YOUR")) {
-    throw new Error("Chưa cấu hình GEMINI_API_KEY. Hãy tạo file .env từ .env.example.");
-  }
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const prompt = [
-    `Learner level: ${payload.level}`,
-    `Topic: ${payload.topic}`,
-    `Current question: ${payload.question}`,
-    `Learner answer: ${payload.answer}`,
-    `Previous conversation: ${JSON.stringify(payload.history || [])}`,
-    "Evaluate the learner answer and generate the next question."
-  ].join("\n");
-
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_INSTRUCTION }] },
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: { responseMimeType: "application/json", temperature: 0.35 }
-    })
-  });
-
-  const data = await response.json();
-  if (!response.ok) {
-    const detail = data?.error?.message || `Gemini API error (${response.status})`;
-    throw new Error(detail);
-  }
-  const text = data?.candidates?.[0]?.content?.parts?.map(p => p.text || "").join("") || "";
-  const cleaned = text.replace(/^```json\s*/i, "").replace(/\s*```$/, "").trim();
-  const result = JSON.parse(cleaned);
-  if (!result.corrected || !result.next_question) throw new Error("AI trả về thiếu dữ liệu cần thiết.");
-  return result;
+function speak(text){
+ if(!("speechSynthesis" in window))return;
+ window.speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(text);u.lang="en-US";u.rate=level==="Beginner"?.82:.96;window.speechSynthesis.speak(u);
 }
-
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
-
-  if (req.method === "GET" && url.pathname === "/api/health") {
-    return send(res, 200, { ok: true, aiConfigured: Boolean(process.env.GEMINI_API_KEY && !process.env.GEMINI_API_KEY.includes("PASTE_YOUR")) });
-  }
-
-  if (req.method === "POST" && url.pathname === "/api/coach") {
-    try {
-      const body = await readBody(req);
-      if (!body.answer || !body.question || !body.topic || !["Beginner", "Basic"].includes(body.level)) {
-        return send(res, 400, { error: "Thiếu câu trả lời, câu hỏi, chủ đề hoặc trình độ hợp lệ." });
-      }
-      const result = await askGemini(body);
-      return send(res, 200, result);
-    } catch (error) {
-      console.error(error);
-      return send(res, 500, { error: error.message || "Không thể xử lý yêu cầu AI." });
-    }
-  }
-
-  if (req.method !== "GET") return send(res, 405, { error: "Method not allowed" });
-
-  const requested = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname.slice(1));
-  const filePath = path.resolve(PUBLIC, requested);
-  if (!filePath.startsWith(PUBLIC + path.sep) && filePath !== path.join(PUBLIC, "index.html")) {
-    return send(res, 403, { error: "Forbidden" });
-  }
-  fs.readFile(filePath, (err, content) => {
-    if (err) return send(res, 404, "Not found", "text/plain; charset=utf-8");
-    send(res, 200, content, MIME[path.extname(filePath)] || "application/octet-stream");
-  });
-});
-
-server.listen(PORT, () => console.log(`SpeakMate AI is running at http://localhost:${PORT}`));
+function updateProgress(){$("questionProgress").textContent=`${scores.length} câu trả lời`;$("progressFill").style.width=Math.min(100,scores.length*10)+"%"}
+async function submitAnswer(){
+ if(busy)return;const answer=$("answerInput").value.trim();if(!answer){$("answerInput").focus();return}
+ busy=true;$("sendBtn").disabled=true;$("sendBtn").textContent="Đang phân tích...";
+ addBubble("user",answer);$("answerInput").value="";
+ try{
+  const res=await fetch("/api/coach",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({level,topic:topic.name,question:currentQuestion,answer,history})});
+  const data=await res.json();if(!res.ok)throw new Error(data.error||"Không thể kết nối AI.");
+  addFeedback(data);scores.push(Number(data.score)||0);history.push({question:currentQuestion,answer,corrected:data.corrected});
+  const stats=getStats();stats.answers.push({date:new Date().toISOString(),topic:topic.name,level,score:Number(data.score)||0,errorType:data.error_type||"Unknown"});saveStats(stats);
+  currentQuestion=data.next_question;addBubble("ai",currentQuestion,data.next_question_vi||"");updateProgress();
+ }catch(err){addBubble("ai","Mình chưa thể phân tích câu trả lời lúc này. Bạn hãy kiểm tra kết nối hoặc cấu hình API rồi thử lại nhé.\n\nChi tiết: "+err.message)}
+ finally{busy=false;$("sendBtn").disabled=false;$("sendBtn").textContent="Gửi câu trả lời"}
+}
+function finishSession(){
+ if(!scores.length){showView("homeView");return}
+ const avg=scores.reduce((a,b)=>a+b,0)/scores.length;
+ const stats=getStats();stats.sessions.push({date:new Date().toISOString(),topic:topic.name,level,answers:scores.length,average:Number(avg.toFixed(1)),durationSeconds:Math.round((Date.now()-sessionStartedAt)/1000)});saveStats(stats);
+ $("finalScore").textContent=avg.toFixed(1);$("finalAnswers").textContent=scores.length;$("finalTopic").textContent=topic.name;$("finalLevel").textContent=level;
+ $("nextTip").textContent=avg>=8?"Rất tốt! Hãy thử chủ đề mới hoặc tăng lên trình độ Basic.":"Hãy xem lại phần giải thích lỗi và luyện lại chủ đề này vào ngày mai.";
+ showView("resultView");
+}
+function setupSpeech(){
+ const SpeechRecognition=window.SpeechRecognition||window.webkitSpeechRecognition;
+ if(!SpeechRecognition){$("micBtn").disabled=true;$("micStatus").textContent="Trình duyệt này chưa hỗ trợ nhận diện giọng nói. Bạn vẫn có thể nhập câu trả lời.";return}
+ recognition=new SpeechRecognition();recognition.lang="en-US";recognition.interimResults=false;recognition.maxAlternatives=1;
+ recognition.onstart=()=>{$("micStatus").textContent="Đang nghe... hãy nói bằng tiếng Anh."; $("micBtn").classList.add("listening")};
+ recognition.onresult=e=>{$("answerInput").value=e.results[0][0].transcript;$("micStatus").textContent="Đã nhận diện. Bạn có thể chỉnh sửa trước khi gửi."};
+ recognition.onerror=e=>{$("micStatus").textContent="Micro gặp sự cố: "+e.error+". Bạn có thể nhập văn bản."};
+ recognition.onend=()=>{$("micBtn").classList.remove("listening")};
+}
+$("startBtn").addEventListener("click",()=>{setupTopics();showView("setupView")});
+document.querySelectorAll("[data-level]").forEach(b=>b.addEventListener("click",()=>{level=b.dataset.level;document.querySelectorAll("[data-level]").forEach(x=>x.classList.toggle("selected",x===b))}));
+$("beginSessionBtn").addEventListener("click",startSession);
+$("sendBtn").addEventListener("click",submitAnswer);
+$("answerInput").addEventListener("keydown",e=>{if(e.key==="Enter"&&!e.shiftKey){e.preventDefault();submitAnswer()}});
+$("hintBtn").addEventListener("click",()=>{$("hintBox").textContent=topic.hint;$("hintBox").classList.remove("hidden")});
+$("repeatBtn").addEventListener("click",()=>speak(currentQuestion));
+$("micBtn").addEventListener("click",()=>{if(recognition){try{recognition.start()}catch{$("micStatus").textContent="Micro đang hoạt động. Hãy đợi một chút."}}});
+$("exitPractice").addEventListener("click",finishSession);
+$("homeBtn").addEventListener("click",()=>{renderStats();showView("homeView")});
+document.querySelectorAll("[data-back]").forEach(b=>b.addEventListener("click",()=>showView("homeView")));
